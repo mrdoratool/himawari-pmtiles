@@ -1,0 +1,271 @@
+name: Build and Deploy Himawari-9 JP01 PMTiles
+
+on:
+  schedule:
+    # 日本時間 06:20〜17:20 の毎時1回 (UTC 21:20-23:20, 00:20-08:20)
+    - cron: "20 21-23,0-8 * * *"
+  workflow_dispatch:
+    inputs:
+      target_datetime:
+        description: "指定UTC時刻 (例: 202612230300 / 空欄なら最新の昼間スロット)"
+        required: false
+        default: ""
+      min_zoom:
+        description: "最小ズーム (例: 3)"
+        required: false
+        default: "3"
+      max_zoom:
+        description: "最大ズーム (8=0.5km基準 / 9=高精細・容量大)"
+        required: false
+        type: choice
+        options:
+          - "8"
+          - "9"
+          - "7"
+        default: "8"
+      tile_format:
+        description: "タイル画像形式 (透過対応)"
+        required: false
+        type: choice
+        options:
+          - "png"
+          - "webp"
+        default: "png"
+      render_mode:
+        description: "合成モード (simple_rgb=安定・高速 / satpy_true_color=satpy標準)"
+        required: false
+        type: choice
+        options:
+          - "simple_rgb"
+          - "satpy_true_color"
+        default: "simple_rgb"
+      resampler:
+        description: "リサンプラー (nearest=高速 / bilinear=滑らか・重い)"
+        required: false
+        type: choice
+        options:
+          - "nearest"
+          - "bilinear"
+        default: "nearest"
+      force_rebuild:
+        description: "公開中と同一スロットでも強制再ビルドする"
+        required: false
+        type: boolean
+        default: true
+
+concurrency:
+  group: himawari-pmtiles-deploy
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash -el {0}
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      AREA_ID: "JP01"
+      S3_BUCKET: "noaa-himawari9"
+      AWS_REGION: "us-east-1"
+      S3_PRODUCT_PREFIX: "AHI-L1b-Japan"
+      KEEP_GENERATIONS: "3"
+      PUBLIC_BASE_URL: ${{ vars.PUBLIC_BASE_URL }}
+      MIN_ZOOM: ${{ github.event.inputs.min_zoom || '3' }}
+      MAX_ZOOM: ${{ github.event.inputs.max_zoom || '8' }}
+      TILE_FORMAT: ${{ github.event.inputs.tile_format || 'png' }}
+      RENDER_MODE: ${{ github.event.inputs.render_mode || 'simple_rgb' }}
+      RESAMPLER: ${{ github.event.inputs.resampler || 'nearest' }}
+      TARGET_DATETIME: ${{ github.event.inputs.target_datetime || '' }}
+      FORCE_REBUILD: ${{ github.event.inputs.force_rebuild || 'false' }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Conda environment (conda-forge)
+        uses: conda-incubator/setup-miniconda@v3
+        with:
+          environment-file: environment.yml
+          activate-environment: himawari
+          auto-activate-base: false
+          auto-update-conda: false
+          python-version: "3.11"
+
+      - name: Check GDAL / MBTiles WEBP support
+        run: |
+          gdalinfo --version
+          gdalinfo --format MBTiles | head -n 30
+
+      - name: Install go-pmtiles CLI
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.local/bin"
+          DOWNLOAD_URL="$(curl -fsSL \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/protomaps/go-pmtiles/releases/latest" \
+            | python3 -c 'import json,sys; d=json.load(sys.stdin); print(next(a["browser_download_url"] for a in d["assets"] if "Linux_x86_64.tar.gz" in a["name"]))')"
+          echo "[INFO] Downloading: ${DOWNLOAD_URL}"
+          curl -fsSL "${DOWNLOAD_URL}" -o /tmp/go-pmtiles.tar.gz
+          tar -xzf /tmp/go-pmtiles.tar.gz -C /tmp
+          install -m 0755 /tmp/pmtiles "$HOME/.local/bin/pmtiles"
+          rm -f /tmp/go-pmtiles.tar.gz /tmp/pmtiles
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/bin/pmtiles" version
+
+      - name: Cache pyspectral LUT (used only in satpy_true_color mode)
+        if: env.RENDER_MODE == 'satpy_true_color'
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/share/pyspectral
+          key: pyspectral-lut-v1
+
+      - name: Fetch Himawari-9 JP01 (.DAT) from AWS Open Data
+        id: fetch
+        run: |
+          set -euo pipefail
+          EXTRA_ARGS=()
+          if [[ "${FORCE_REBUILD}" == "true" || -n "${TARGET_DATETIME}" ]]; then
+            EXTRA_ARGS+=(--force)
+          elif [[ -n "${PUBLIC_BASE_URL}" ]]; then
+            EXTRA_ARGS+=(--skip-if-same-slot-url "${PUBLIC_BASE_URL%/}/latest.json")
+          fi
+          if [[ -n "${TARGET_DATETIME}" ]]; then
+            EXTRA_ARGS+=(--target-datetime "${TARGET_DATETIME}")
+          fi
+
+          python3 scripts/fetch_himawari_jp01.py \
+            --bucket "${S3_BUCKET}" \
+            --region "${AWS_REGION}" \
+            --product-prefix "${S3_PRODUCT_PREFIX}" \
+            --area-id "${AREA_ID}" \
+            --bands "B01,B02,B03,B04" \
+            --out-dir "work/raw" \
+            --lookback-hours 24 \
+            --min-solar-elevation 5.0 \
+            "${EXTRA_ARGS[@]}"
+
+      - name: Build PMTiles and clean up raw/intermediate files
+        id: build
+        if: steps.fetch.outputs.skip_same_slot != 'true'
+        run: |
+          set -euo pipefail
+          # python3 scripts/build_pmtiles.py \
+          #   --input-dir "work/raw" \
+          #   --tmp-dir "work/tmp" \
+          #   --out-dir "work/out" \
+          #   --area-id "${AREA_ID}" \
+          #   --mode "${RENDER_MODE}" \
+          #   --resampler "bilinear" \
+          #   --min-zoom "${MIN_ZOOM}" \
+          #   --max-zoom "${MAX_ZOOM}" \
+          #   --tile-format "${TILE_FORMAT}" \
+          #   --webp-quality 85 \
+          #   --gamma 2.2 \
+          #   --gain 1.05 \
+          #   --nir-green-weight 0.07
+          python3 scripts/build_pmtiles.py \
+            --input-dir "work/raw" \
+            --tmp-dir "work/tmp" \
+            --out-dir "work/out" \
+            --area-id "${AREA_ID}" \
+            --mode "${RENDER_MODE}" \
+            --resampler "${RESAMPLER}" \
+            --radius-of-influence 10000 \
+            --tif-compress "none" \
+            --gdal-threads "ALL_CPUS" \
+            --gdal-cachemax-mb 512 \
+            --overview-resampling "bilinear" \
+            --min-zoom "${MIN_ZOOM}" \
+            --max-zoom "${MAX_ZOOM}" \
+            --tile-format "${TILE_FORMAT}" \
+            --webp-quality 85 \
+            --gamma 2.2 \
+            --gain 1.05 \
+            --nir-green-weight 0.07
+
+          # 元データ(.DAT)と一時領域を削除してディスクを節約
+          rm -rf work/raw work/tmp
+          ls -lh work/out/
+          df -h
+
+      - name: Deploy to Xserver via SSH/SCP (atomic swap)
+        if: steps.fetch.outputs.skip_same_slot != 'true'
+        env:
+          XSERVER_HOST: ${{ secrets.XSERVER_HOST }}
+          XSERVER_PORT: ${{ secrets.XSERVER_PORT }}
+          XSERVER_USER: ${{ secrets.XSERVER_USER }}
+          XSERVER_SSH_KEY: ${{ secrets.XSERVER_SSH_KEY }}
+          XSERVER_KNOWN_HOSTS: ${{ secrets.XSERVER_KNOWN_HOSTS }}
+          XSERVER_REMOTE_DIR: ${{ secrets.XSERVER_REMOTE_DIR }}
+          PMTILES_FILE: ${{ steps.build.outputs.pmtiles_file }}
+        run: |
+          set -euo pipefail
+          PORT="${XSERVER_PORT:-10022}"
+          REMOTE_DIR="${XSERVER_REMOTE_DIR%/}"
+          PMTILES_PATH="work/out/${PMTILES_FILE}"
+          META_PATH="work/out/latest.json"
+
+          if [[ -z "${XSERVER_HOST}" || -z "${XSERVER_USER}" || -z "${XSERVER_SSH_KEY}" || -z "${REMOTE_DIR}" ]]; then
+            echo "[ERROR] 必須の GitHub Secrets (XSERVER_HOST / XSERVER_USER / XSERVER_SSH_KEY / XSERVER_REMOTE_DIR) が未設定です。"
+            exit 1
+          fi
+
+          mkdir -p "$HOME/.ssh"
+          chmod 700 "$HOME/.ssh"
+          printf '%s\n' "${XSERVER_SSH_KEY}" > "$HOME/.ssh/id_deploy"
+          chmod 600 "$HOME/.ssh/id_deploy"
+
+          if [[ -n "${XSERVER_KNOWN_HOSTS}" ]]; then
+            printf '%s\n' "${XSERVER_KNOWN_HOSTS}" > "$HOME/.ssh/known_hosts"
+          else
+            echo "[WARN] XSERVER_KNOWN_HOSTS が未設定のため ssh-keyscan で取得します。運用安定後は Secrets に固定登録してください。"
+            ssh-keyscan -p "${PORT}" "${XSERVER_HOST}" > "$HOME/.ssh/known_hosts"
+          fi
+          chmod 600 "$HOME/.ssh/known_hosts"
+
+          SSH_OPTS=(-i "$HOME/.ssh/id_deploy" -p "${PORT}" -o StrictHostKeyChecking=yes -o BatchMode=yes)
+          SCP_OPTS=(-i "$HOME/.ssh/id_deploy" -P "${PORT}" -o StrictHostKeyChecking=yes -o BatchMode=yes)
+
+          ssh "${SSH_OPTS[@]}" "${XSERVER_USER}@${XSERVER_HOST}" "mkdir -p '${REMOTE_DIR}'"
+
+          # 1) 世代ファイル名で .tmp アップロード -> アトミック mv
+          scp "${SCP_OPTS[@]}" "${PMTILES_PATH}" "${XSERVER_USER}@${XSERVER_HOST}:${REMOTE_DIR}/${PMTILES_FILE}.tmp"
+          ssh "${SSH_OPTS[@]}" "${XSERVER_USER}@${XSERVER_HOST}" "mv -f '${REMOTE_DIR}/${PMTILES_FILE}.tmp' '${REMOTE_DIR}/${PMTILES_FILE}' && chmod 644 '${REMOTE_DIR}/${PMTILES_FILE}'"
+
+          # 2) 固定名 latest.pmtiles 互換コピーをアトミック置換
+          ssh "${SSH_OPTS[@]}" "${XSERVER_USER}@${XSERVER_HOST}" "cp -f '${REMOTE_DIR}/${PMTILES_FILE}' '${REMOTE_DIR}/latest.pmtiles.tmp' && mv -f '${REMOTE_DIR}/latest.pmtiles.tmp' '${REMOTE_DIR}/latest.pmtiles' && chmod 644 '${REMOTE_DIR}/latest.pmtiles'"
+
+          # 3) latest.json を最後にアトミック置換
+          scp "${SCP_OPTS[@]}" "${META_PATH}" "${XSERVER_USER}@${XSERVER_HOST}:${REMOTE_DIR}/latest.json.tmp"
+          ssh "${SSH_OPTS[@]}" "${XSERVER_USER}@${XSERVER_HOST}" "mv -f '${REMOTE_DIR}/latest.json.tmp' '${REMOTE_DIR}/latest.json' && chmod 644 '${REMOTE_DIR}/latest.json'"
+
+          # 4) 古い世代ファイルを削除（直近 KEEP_GENERATIONS 件のみ維持）
+          ssh "${SSH_OPTS[@]}" "${XSERVER_USER}@${XSERVER_HOST}" "bash -c \"ls -1t '${REMOTE_DIR}'/himawari_jp01_*.pmtiles 2>/dev/null | tail -n +$((KEEP_GENERATIONS + 1)) | xargs -r rm -f\""
+
+      - name: Verify HTTP Range (206 Partial Content) on deployed file
+        if: steps.fetch.outputs.skip_same_slot != 'true' && env.PUBLIC_BASE_URL != ''
+        run: |
+          set -euo pipefail
+          URL="${PUBLIC_BASE_URL%/}/latest.pmtiles"
+          echo "[INFO] Checking Range response: ${URL}"
+          STATUS="$(curl -s -o /dev/null -w '%{http_code}' -H 'Range: bytes=0-127' "${URL}")"
+          echo "[INFO] HTTP Status: ${STATUS}"
+          curl -sD - -o /dev/null -H 'Range: bytes=0-127' "${URL}"
+          if [[ "${STATUS}" != "206" ]]; then
+            echo "[ERROR] 206 Partial Content が返りませんでした (status=${STATUS})。.htaccess 設定を確認してください。"
+            exit 1
+          fi
+
+      - name: Cleanup secrets and workspace
+        if: always()
+        run: |
+          rm -f "$HOME/.ssh/id_deploy" "$HOME/.ssh/known_hosts"
+          rm -rf work

@@ -1,0 +1,26 @@
+name: himawari
+channels:
+  - conda-forge
+  - nodefaults
+dependencies:
+  - python=3.11
+  - gdal>=3.8
+  - proj
+  - geos
+  - libwebp
+  - numpy
+  - pillow
+  - boto3
+  - botocore
+  - dask
+  - xarray
+  - netcdf4
+  - scipy
+  - pykdtree
+  - pyproj
+  - pyresample
+  - rasterio
+  - satpy
+  - pyspectral
+  - trollimage
+  - pip

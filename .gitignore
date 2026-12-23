@@ -1,0 +1,26 @@
+# 作業領域・衛星データ・中間ファイル
+work/
+*.DAT
+*.DAT.bz2
+*.tif
+*.tiff
+*.mbtiles
+
+# 公開生成物（エックスサーバーへデプロイされるもの）
+web/*.pmtiles
+web/latest.json
+web/*.tmp
+
+# 秘密鍵・環境設定
+*.pem
+*.key
+*_deploy
+*_deploy.pub
+.env
+
+# Python / OS の一時ファイル
+__pycache__/
+*.pyc
+.DS_Store
+.conda/
+memo.txt
