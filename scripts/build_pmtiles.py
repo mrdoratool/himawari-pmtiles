@@ -6,9 +6,11 @@
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import math
 import os
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -21,6 +23,7 @@ import numpy as np
 import pyproj
 import rasterio
 from dask import compute as dask_compute
+from PIL import Image
 from pyresample.geometry import AreaDefinition
 from rasterio.enums import ColorInterp
 from rasterio.transform import from_bounds
@@ -29,6 +32,40 @@ from satpy import Scene
 JST = timezone(timedelta(hours=9))
 WEB_MERCATOR_INITIAL_RES = 2.0 * math.pi * 6378137.0 / 256.0  # zoom=0: 約 156543.0339 m/px
 MAX_MERCATOR_LAT = 85.05112878
+
+PRODUCT_MAX_ZOOM: dict[str, int] = {
+    "true_color": 8,
+    "vis_red": 8,
+    "vis_blue": 7,
+    "vis_green": 7,
+    "nir": 7,
+    "ir": 6,
+    "band": 6,
+}
+
+PRODUCT_DEFAULT_BAND: dict[str, str] = {
+    "vis_red": "B03",
+    "vis_blue": "B01",
+    "vis_green": "B02",
+    "nir": "B04",
+    "ir": "B13",
+    "band": "B13",
+}
+
+
+def resolve_max_zoom_for_band(product_type: str, band_id: str, requested_max_zoom: int) -> int:
+    """要求された max_zoom とバンド別最高解像度から実効 max_zoom を決定する。"""
+    if requested_max_zoom > 0:
+        return requested_max_zoom
+    ptype = product_type.strip().lower()
+    if ptype == "band" and re.match(r"^B(0[1-9]|1[0-6])$", band_id.upper()):
+        num = int(band_id.upper()[1:])
+        if num == 3:
+            return 8
+        if num in (1, 2, 4):
+            return 7
+        return 6
+    return PRODUCT_MAX_ZOOM.get(ptype, 8)
 
 
 def write_github_output(values: dict[str, str]) -> None:
@@ -198,6 +235,128 @@ def build_resample_kwargs(
     return kwargs
 
 
+def write_rgba_geotiff(
+    out_tif: Path,
+    extent_3857: tuple[float, float, float, float],
+    r_u8: np.ndarray,
+    g_u8: np.ndarray,
+    b_u8: np.ndarray,
+    a_u8: np.ndarray,
+    tif_compress: str = "NONE",
+) -> None:
+    """RGBA uint8 配列を EPSG:3857 GeoTIFF へ書き出す。"""
+    xmin, ymin, xmax, ymax = extent_3857
+    height, width = r_u8.shape
+    transform = from_bounds(xmin, ymin, xmax, ymax, width, height)
+
+    t_tif = time.perf_counter()
+    out_tif.parent.mkdir(parents=True, exist_ok=True)
+    tif_profile = {
+        "driver": "GTiff",
+        "height": height,
+        "width": width,
+        "count": 4,
+        "dtype": np.uint8,
+        "crs": "EPSG:3857",
+        "transform": transform,
+        "tiled": True,
+        "blockxsize": 256,
+        "blockysize": 256,
+    }
+    compress_upper = tif_compress.strip().upper()
+    if compress_upper and compress_upper != "NONE":
+        tif_profile["compress"] = compress_upper
+
+    with rasterio.open(out_tif, "w", **tif_profile) as dst:
+        dst.write(r_u8, 1)
+        dst.write(g_u8, 2)
+        dst.write(b_u8, 3)
+        dst.write(a_u8, 4)
+        dst.colorinterp = [
+            ColorInterp.red,
+            ColorInterp.green,
+            ColorInterp.blue,
+            ColorInterp.alpha,
+        ]
+        dst.set_band_description(1, "Red")
+        dst.set_band_description(2, "Green")
+        dst.set_band_description(3, "Blue")
+        dst.set_band_description(4, "Alpha")
+    print(
+        f"[TIME] GeoTIFF 書き出し (compress={compress_upper or 'NONE'}): {time.perf_counter() - t_tif:.2f}s"
+    )
+    print(f"[OK] RGBA GeoTIFF 出力完了: {out_tif} ({width}x{height})")
+
+
+def render_grayscale_band_geotiff(
+    scn: Scene,
+    band_id: str,
+    target_area: AreaDefinition,
+    extent_3857: tuple[float, float, float, float],
+    out_tif: Path,
+    resampler: str,
+    gamma: float,
+    gain: float,
+    radius_of_influence: int = 10000,
+    resample_cache_dir: str = "",
+    tif_compress: str = "NONE",
+    ir_min_k: float = 190.0,
+    ir_max_k: float = 310.0,
+) -> None:
+    """
+    単バンド (B01〜B16) を白黒（グレースケール RGBA: R=G=B）で EPSG:3857 GeoTIFF 化する。
+    B05〜B16 の赤外バンドは輝度温度(K)を反転し、雲頂低温=白 / 海面高温=黒とする。
+    """
+    band_upper = band_id.strip().upper()
+    band_num = int(band_upper[1:]) if re.match(r"^B(0[1-9]|1[0-6])$", band_upper) else 3
+    is_thermal = band_num >= 5
+
+    t_load = time.perf_counter()
+    scn.load([band_upper])
+    print(f"[TIME] scn.load(['{band_upper}']): {time.perf_counter() - t_load:.2f}s")
+
+    t_resample = time.perf_counter()
+    resample_kwargs = build_resample_kwargs(resampler, radius_of_influence, resample_cache_dir)
+    print(f"[INFO] grayscale resample 開始: band={band_upper}, thermal={is_thermal}, resampler={resampler}")
+    local_scn = scn.resample(target_area, resampler=resampler, **resample_kwargs)
+
+    t_compute = time.perf_counter()
+    (raw_arr,) = dask_compute(local_scn[band_upper].data)
+    print(
+        f"[TIME] resample + dask.compute: {time.perf_counter() - t_resample:.2f}s "
+        f"(compute単体: {time.perf_counter() - t_compute:.2f}s)"
+    )
+
+    t_gray = time.perf_counter()
+    arr = np.asarray(raw_arr, dtype=np.float32)
+    valid = np.isfinite(arr)
+
+    if is_thermal:
+        # 輝度温度(K)を反転して正規化（低温=1.0[白], 高温=0.0[黒]）
+        denom = max(1.0, ir_max_k - ir_min_k)
+        norm = 1.0 - np.clip((arr - ir_min_k) / denom, 0.0, 1.0)
+        inv_gamma = 1.0 / max(0.1, gamma)
+        gray_u8 = np.clip(np.rint(np.power(np.where(valid, norm, 0.0), inv_gamma) * 255.0), 0, 255).astype(np.uint8)
+    else:
+        refl = array_to_reflectance(arr, local_scn[band_upper].attrs)
+        inv_gamma = 1.0 / max(0.1, gamma)
+        safe = np.where(valid, np.clip(refl * gain, 0.0, 1.0), 0.0)
+        gray_u8 = np.clip(np.rint(np.power(safe, inv_gamma) * 255.0), 0, 255).astype(np.uint8)
+
+    a_u8 = np.where(valid, 255, 0).astype(np.uint8)
+    print(f"[TIME] グレースケール変換: {time.perf_counter() - t_gray:.2f}s")
+
+    write_rgba_geotiff(
+        out_tif=out_tif,
+        extent_3857=extent_3857,
+        r_u8=gray_u8,
+        g_u8=gray_u8,
+        b_u8=gray_u8,
+        a_u8=a_u8,
+        tif_compress=tif_compress,
+    )
+
+
 # def render_simple_rgb_geotiff(
 #     scn: Scene,
 #     target_area: AreaDefinition,
@@ -226,7 +385,9 @@ def render_simple_rgb_geotiff(
     RGBA 8bit EPSG:3857 GeoTIFF を生成する。
     """
     available = set(scn.available_dataset_names())
-    load_bands = ["B01", "B02", "B03"]
+    load_bands = [b for b in ("B01", "B02", "B03") if b in available]
+    if len(load_bands) < 3:
+        raise RuntimeError(f"true_color に必要な B01/B02/B03 が不足しています: available={sorted(available)}")
     use_b04 = ("B04" in available) and (nir_green_weight > 0.0)
     if use_b04:
         load_bands.append("B04")
@@ -289,62 +450,19 @@ def render_simple_rgb_geotiff(
     a_u8 = np.where(valid, 255, 0).astype(np.uint8)
     print(f"[TIME] RGB ガンマ補正・uint8 変換: {time.perf_counter() - t_rgb:.2f}s")
 
-    xmin, ymin, xmax, ymax = extent_3857
-    height, width = r_u8.shape
-    transform = from_bounds(xmin, ymin, xmax, ymax, width, height)
-
-    t_tif = time.perf_counter()
-    out_tif.parent.mkdir(parents=True, exist_ok=True)
-    # with rasterio.open(
-    #     out_tif,
-    #     "w",
-    #     driver="GTiff",
-    #     height=height,
-    #     width=width,
-    #     count=4,
-    #     dtype=np.uint8,
-    #     crs="EPSG:3857",
-    #     transform=transform,
-    #     compress="DEFLATE",
-    #     tiled=True,
-    #     blockxsize=256,
-    #     blockysize=256,
-    # ) as dst:
-    tif_profile = {
-        "driver": "GTiff",
-        "height": height,
-        "width": width,
-        "count": 4,
-        "dtype": np.uint8,
-        "crs": "EPSG:3857",
-        "transform": transform,
-        "tiled": True,
-        "blockxsize": 256,
-        "blockysize": 256,
-    }
-    compress_upper = tif_compress.strip().upper()
-    if compress_upper and compress_upper != "NONE":
-        tif_profile["compress"] = compress_upper
-
-    with rasterio.open(out_tif, "w", **tif_profile) as dst:
-        dst.write(r_u8, 1)
-        dst.write(g_u8, 2)
-        dst.write(b_u8, 3)
-        dst.write(a_u8, 4)
-        dst.colorinterp = [
-            ColorInterp.red,
-            ColorInterp.green,
-            ColorInterp.blue,
-            ColorInterp.alpha,
-        ]
-        dst.set_band_description(1, "Red")
-        dst.set_band_description(2, "Green")
-        dst.set_band_description(3, "Blue")
-        dst.set_band_description(4, "Alpha")
-    print(
-        f"[TIME] GeoTIFF 書き出し (compress={compress_upper or 'NONE'}): {time.perf_counter() - t_tif:.2f}s"
+    # xmin, ymin, xmax, ymax = extent_3857
+    # height, width = r_u8.shape
+    # transform = from_bounds(xmin, ymin, xmax, ymax, width, height)
+    # ...
+    write_rgba_geotiff(
+        out_tif=out_tif,
+        extent_3857=extent_3857,
+        r_u8=r_u8,
+        g_u8=g_u8,
+        b_u8=b_u8,
+        a_u8=a_u8,
+        tif_compress=tif_compress,
     )
-    print(f"[OK] RGBA GeoTIFF 出力完了: {out_tif} ({width}x{height})")
 
 
 # def render_satpy_true_color_geotiff(
@@ -438,6 +556,50 @@ def render_satpy_true_color_geotiff(
     print(f"[OK] satpy true_color GeoTIFF 出力完了: {out_tif}")
 
 
+def compact_low_zoom_mbtiles_tiles(mbtiles_path: Path, max_compact_zoom: int, quality: int = 65) -> None:
+    """
+    低ズーム帯 (zoom_level <= max_compact_zoom) のタイルを WebP 低品質へ再圧縮して容量を削減する。
+    ※ PMTiles v3 は単一タイル形式前提のため、対象タイルが PNG 形式の場合のみ再エンコードする。
+    """
+    if max_compact_zoom < 0:
+        return
+    t0 = time.perf_counter()
+    conn = sqlite3.connect(str(mbtiles_path))
+    try:
+        cur = conn.cursor()
+        rows = cur.execute(
+            "SELECT zoom_level, tile_column, tile_row, tile_data FROM tiles WHERE zoom_level <= ?",
+            (max_compact_zoom,),
+        ).fetchall()
+        updated = 0
+        saved_bytes = 0
+        for z, x, y, blob in rows:
+            if not blob or not blob.startswith(b"\x89PNG"):
+                continue
+            with Image.open(io.BytesIO(blob)) as im:
+                rgba = im.convert("RGBA")
+                buf = io.BytesIO()
+                rgba.save(buf, format="WEBP", quality=quality, method=4)
+                new_blob = buf.getvalue()
+            if len(new_blob) < len(blob):
+                cur.execute(
+                    "UPDATE tiles SET tile_data = ? WHERE zoom_level = ? AND tile_column = ? AND tile_row = ?",
+                    (sqlite3.Binary(new_blob), z, x, y),
+                )
+                saved_bytes += len(blob) - len(new_blob)
+                updated += 1
+        conn.commit()
+        if updated > 0:
+            cur.execute("VACUUM")
+            conn.commit()
+        print(
+            f"[TIME] 低ズーム軽量化 (z<={max_compact_zoom}, q={quality}): "
+            f"{updated}枚更新, -{saved_bytes / (1024 * 1024):.2f} MiB ({time.perf_counter() - t0:.2f}s)"
+        )
+    finally:
+        conn.close()
+
+
 def inspect_and_update_mbtiles_metadata(
     mbtiles_path: Path,
     bounds_wgs84: tuple[float, float, float, float],
@@ -509,8 +671,11 @@ def convert_geotiff_to_pmtiles(
     attribution: str,
     gdal_threads: str = "ALL_CPUS",
     gdal_cachemax_mb: int = 512,
-    overview_resampling: str = "bilinear",
+    overview_resampling: str = "nearest",
     skip_verify: bool = False,
+    compact_low_zoom: bool = False,
+    compact_max_zoom: int = 6,
+    compact_webp_quality: int = 65,
 ) -> tuple[int, int]:
     """GeoTIFF -> MBTiles (+ gdaladdo オーバービュー) -> PMTiles に変換する。"""
     mbtiles_path.parent.mkdir(parents=True, exist_ok=True)
@@ -552,7 +717,7 @@ def convert_geotiff_to_pmtiles(
         "-co",
         f"TILE_FORMAT={fmt_upper}",
         "-co",
-        "RESAMPLING=BILINEAR",
+        "RESAMPLING=NEAREST",
         "-co",
         "ZOOM_LEVEL_STRATEGY=UPPER",
         "-co",
@@ -591,6 +756,13 @@ def convert_geotiff_to_pmtiles(
             *factors,
         ]
         run_cmd(addo_cmd)
+
+    if compact_low_zoom and fmt_upper == "PNG":
+        compact_low_zoom_mbtiles_tiles(
+            mbtiles_path=mbtiles_path,
+            max_compact_zoom=compact_max_zoom,
+            quality=compact_webp_quality,
+        )
 
     actual_min, actual_max = inspect_and_update_mbtiles_metadata(
         mbtiles_path, bounds_wgs84, name, description, attribution
@@ -631,6 +803,12 @@ def main() -> int:
     parser.add_argument("--input-dir", default="work/raw")
     parser.add_argument("--tmp-dir", default="work/tmp")
     parser.add_argument("--out-dir", default="work/out")
+    parser.add_argument(
+        "--product-type",
+        choices=["true_color", "vis_red", "vis_blue", "vis_green", "nir", "ir", "band"],
+        default=os.environ.get("PRODUCT_TYPE", "true_color"),
+    )
+    parser.add_argument("--band", default=os.environ.get("BAND_ID", "B13"))
     parser.add_argument("--mode", choices=["simple_rgb", "satpy_true_color"], default=os.environ.get("RENDER_MODE", "simple_rgb"))
     # parser.add_argument("--resampler", choices=["bilinear", "nearest"], default=os.environ.get("RESAMPLER", "bilinear"))
     parser.add_argument("--resampler", choices=["bilinear", "nearest"], default=os.environ.get("RESAMPLER", "nearest"))
@@ -639,21 +817,26 @@ def main() -> int:
     parser.add_argument("--tif-compress", choices=["none", "deflate", "lzw"], default=os.environ.get("TIF_COMPRESS", "none"))
     parser.add_argument("--gdal-threads", default=os.environ.get("GDAL_THREADS", "ALL_CPUS"))
     parser.add_argument("--gdal-cachemax-mb", type=int, default=int(os.environ.get("GDAL_CACHEMAX_MB", "512")))
-    parser.add_argument("--overview-resampling", choices=["bilinear", "average", "nearest"], default=os.environ.get("OVERVIEW_RESAMPLING", "bilinear"))
+    # parser.add_argument("--overview-resampling", choices=["bilinear", "average", "nearest"], default=os.environ.get("OVERVIEW_RESAMPLING", "bilinear"))
+    parser.add_argument("--overview-resampling", choices=["bilinear", "average", "nearest"], default=os.environ.get("OVERVIEW_RESAMPLING", "nearest"))
     parser.add_argument("--skip-verify", action="store_true")
-    parser.add_argument("--min-zoom", type=int, default=int(os.environ.get("MIN_ZOOM", "3")))
-    parser.add_argument("--max-zoom", type=int, default=int(os.environ.get("MAX_ZOOM", "8")))
+    parser.add_argument("--compact-low-zoom", action="store_true", default=os.environ.get("COMPACT_LOW_ZOOM", "false").lower() == "true")
+    parser.add_argument("--compact-max-zoom", type=int, default=int(os.environ.get("COMPACT_MAX_ZOOM", "6")))
+    parser.add_argument("--compact-webp-quality", type=int, default=int(os.environ.get("COMPACT_WEBP_QUALITY", "65")))
+    # parser.add_argument("--min-zoom", type=int, default=int(os.environ.get("MIN_ZOOM", "3")))
+    parser.add_argument("--min-zoom", type=int, default=int(os.environ.get("MIN_ZOOM", "4")))
+    # parser.add_argument("--max-zoom", type=int, default=int(os.environ.get("MAX_ZOOM", "8")))
+    parser.add_argument("--max-zoom", type=int, default=int(os.environ.get("MAX_ZOOM", "0")))
     parser.add_argument("--tile-format", choices=["png", "webp"], default=os.environ.get("TILE_FORMAT", "png"))
-    parser.add_argument("--webp-quality", type=int, default=int(os.environ.get("WEBP_QUALITY", "85")))
+    parser.add_argument("--webp-quality", type=int, default=int(os.environ.get("WEBP_QUALITY", "82")))
     parser.add_argument("--gamma", type=float, default=float(os.environ.get("GAMMA", "2.2")))
     parser.add_argument("--gain", type=float, default=float(os.environ.get("GAIN", "1.05")))
     parser.add_argument("--nir-green-weight", type=float, default=float(os.environ.get("NIR_GREEN_WEIGHT", "0.07")))
+    parser.add_argument("--ir-min-k", type=float, default=float(os.environ.get("IR_MIN_K", "190.0")))
+    parser.add_argument("--ir-max-k", type=float, default=float(os.environ.get("IR_MAX_K", "310.0")))
     parser.add_argument("--area-id", default=os.environ.get("AREA_ID", "JP01"))
     parser.add_argument("--keep-intermediate", action="store_true")
     args = parser.parse_args()
-
-    if args.min_zoom > args.max_zoom:
-        raise ValueError(f"min_zoom ({args.min_zoom}) は max_zoom ({args.max_zoom}) 以下にしてください。")
 
     input_dir = Path(args.input_dir)
     tmp_dir = Path(args.tmp_dir)
@@ -667,6 +850,8 @@ def main() -> int:
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         files = [str(Path(f)) for f in manifest["files"]]
         area_id = manifest.get("area_id", args.area_id)
+        product_type = manifest.get("product_type", args.product_type)
+        band_id = manifest.get("band_id") or PRODUCT_DEFAULT_BAND.get(product_type, args.band.upper())
         timestamp_compact = manifest["timestamp_compact"]
         slot_utc = manifest["slot_utc"]
         slot_jst = manifest["slot_jst"]
@@ -685,78 +870,107 @@ def main() -> int:
             raise RuntimeError(f"{input_dir} に {args.area_id} の .DAT(.bz2) ファイルが見つかりません。")
         files = matched
         area_id = args.area_id
+        product_type = args.product_type
+        band_id = PRODUCT_DEFAULT_BAND.get(product_type, args.band.upper())
         now_utc = datetime.now(timezone.utc)
         timestamp_compact = now_utc.strftime("%Y%m%d%H%M")
         slot_utc = now_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
         slot_jst = now_utc.astimezone(JST).strftime("%Y-%m-%d %H:%M JST")
         solar_elev = None
 
-    print(f"[INFO] 読み込みファイル数: {len(files)}")
+    effective_max_zoom = resolve_max_zoom_for_band(product_type, band_id, args.max_zoom)
+    if args.min_zoom > effective_max_zoom:
+        raise ValueError(f"min_zoom ({args.min_zoom}) は max_zoom ({effective_max_zoom}) 以下にしてください。")
+
+    print(f"[INFO] 読み込みファイル数: {len(files)} / product_type={product_type} / max_zoom={effective_max_zoom}")
     for f in files:
         print(f"  - {f}")
 
     t_scene = time.perf_counter()
     scn = Scene(reader="ahi_hsd", filenames=files)
-    ref_band = "B03" if "B03" in scn.available_dataset_names() else sorted(scn.available_dataset_names())[0]
+    available = set(scn.available_dataset_names())
+    if product_type == "true_color":
+        ref_band = "B03" if "B03" in available else sorted(available)[0]
+    else:
+        target_band = band_id.upper()
+        ref_band = target_band if target_band in available else sorted(available)[0]
     scn.load([ref_band])
     src_area = scn[ref_band].attrs["area"]
-    print(f"[TIME] Scene 初期化・基準バンドメタ読込: {time.perf_counter() - t_scene:.2f}s")
+    print(f"[TIME] Scene 初期化・基準バンドメタ読込 ({ref_band}): {time.perf_counter() - t_scene:.2f}s")
 
     target_area, bounds_wgs84, extent_3857 = compute_target_mercator_area(
         src_area=src_area,
         area_id=area_id,
-        max_zoom=args.max_zoom,
+        max_zoom=effective_max_zoom,
     )
 
-    geotiff_path = tmp_dir / f"himawari_{area_id.lower()}_{timestamp_compact}.tif"
-    mbtiles_path = tmp_dir / f"himawari_{area_id.lower()}_{timestamp_compact}.mbtiles"
-    output_filename = f"himawari_{area_id.lower()}_{timestamp_compact}.pmtiles"
+    tag = product_type if product_type != "band" else band_id.lower()
+    geotiff_path = tmp_dir / f"himawari_{area_id.lower()}_{tag}_{timestamp_compact}.tif"
+    mbtiles_path = tmp_dir / f"himawari_{area_id.lower()}_{tag}_{timestamp_compact}.mbtiles"
+    output_filename = f"himawari_{area_id.lower()}_{tag}_{timestamp_compact}.pmtiles"
     pmtiles_path = out_dir / output_filename
 
-    if args.mode == "simple_rgb":
-        # render_simple_rgb_geotiff(
-        #     scn=scn,
-        #     target_area=target_area,
-        #     extent_3857=extent_3857,
-        #     out_tif=geotiff_path,
-        #     resampler=args.resampler,
-        #     gamma=args.gamma,
-        #     gain=args.gain,
-        #     nir_green_weight=args.nir_green_weight,
-        # )
-        render_simple_rgb_geotiff(
+    if product_type == "true_color":
+        if args.mode == "simple_rgb":
+            # render_simple_rgb_geotiff(
+            #     scn=scn,
+            #     target_area=target_area,
+            #     extent_3857=extent_3857,
+            #     out_tif=geotiff_path,
+            #     resampler=args.resampler,
+            #     gamma=args.gamma,
+            #     gain=args.gain,
+            #     nir_green_weight=args.nir_green_weight,
+            # )
+            render_simple_rgb_geotiff(
+                scn=scn,
+                target_area=target_area,
+                extent_3857=extent_3857,
+                out_tif=geotiff_path,
+                resampler=args.resampler,
+                gamma=args.gamma,
+                gain=args.gain,
+                nir_green_weight=args.nir_green_weight,
+                radius_of_influence=args.radius_of_influence,
+                resample_cache_dir=args.resample_cache_dir,
+                tif_compress=args.tif_compress,
+            )
+        else:
+            # render_satpy_true_color_geotiff(
+            #     scn=scn,
+            #     target_area=target_area,
+            #     out_tif=geotiff_path,
+            #     resampler=args.resampler,
+            # )
+            render_satpy_true_color_geotiff(
+                scn=scn,
+                target_area=target_area,
+                out_tif=geotiff_path,
+                resampler=args.resampler,
+                radius_of_influence=args.radius_of_influence,
+                resample_cache_dir=args.resample_cache_dir,
+                tif_compress=args.tif_compress,
+            )
+    else:
+        render_grayscale_band_geotiff(
             scn=scn,
+            band_id=ref_band,
             target_area=target_area,
             extent_3857=extent_3857,
             out_tif=geotiff_path,
             resampler=args.resampler,
             gamma=args.gamma,
             gain=args.gain,
-            nir_green_weight=args.nir_green_weight,
             radius_of_influence=args.radius_of_influence,
             resample_cache_dir=args.resample_cache_dir,
             tif_compress=args.tif_compress,
-        )
-    else:
-        # render_satpy_true_color_geotiff(
-        #     scn=scn,
-        #     target_area=target_area,
-        #     out_tif=geotiff_path,
-        #     resampler=args.resampler,
-        # )
-        render_satpy_true_color_geotiff(
-            scn=scn,
-            target_area=target_area,
-            out_tif=geotiff_path,
-            resampler=args.resampler,
-            radius_of_influence=args.radius_of_influence,
-            resample_cache_dir=args.resample_cache_dir,
-            tif_compress=args.tif_compress,
+            ir_min_k=args.ir_min_k,
+            ir_max_k=args.ir_max_k,
         )
 
     attribution = "Himawari-9 AHI (JMA / NOAA Open Data)"
-    name = f"Himawari-9 {area_id} True Color"
-    description = f"Himawari-9 AHI {area_id} ({slot_jst})"
+    name = f"Himawari-9 {area_id} {tag.upper()}"
+    description = f"Himawari-9 AHI {area_id} {tag.upper()} ({slot_jst})"
 
     # actual_min, actual_max = convert_geotiff_to_pmtiles(
     #     geotiff_path=geotiff_path,
@@ -785,6 +999,9 @@ def main() -> int:
         gdal_cachemax_mb=args.gdal_cachemax_mb,
         overview_resampling=args.overview_resampling,
         skip_verify=args.skip_verify,
+        compact_low_zoom=args.compact_low_zoom,
+        compact_max_zoom=args.compact_max_zoom,
+        compact_webp_quality=args.compact_webp_quality,
     )
 
     file_size = pmtiles_path.stat().st_size
@@ -794,8 +1011,11 @@ def main() -> int:
         "slot_jst": slot_jst,
         "timestamp_compact": timestamp_compact,
         "area_id": area_id,
+        "product_type": product_type,
+        "band_id": ref_band if product_type != "true_color" else "RGB",
+        "grayscale": product_type != "true_color",
         "file": output_filename,
-        "latest_alias": "latest.pmtiles",
+        "latest_alias": f"latest_{tag}.pmtiles" if product_type != "true_color" else "latest.pmtiles",
         "bounds_wgs84": [round(v, 6) for v in bounds_wgs84],
         "minzoom": actual_min,
         "maxzoom": actual_max,
@@ -806,7 +1026,8 @@ def main() -> int:
         "attribution": attribution,
         "built_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     }
-    meta_path = out_dir / "latest.json"
+    meta_filename = "latest.json" if product_type == "true_color" else f"latest_{tag}.json"
+    meta_path = out_dir / meta_filename
     meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
 
     # ディスク節約のため中間ファイル (.tif, .mbtiles) を即時削除
@@ -824,7 +1045,10 @@ def main() -> int:
         {
             "pmtiles_file": output_filename,
             "pmtiles_path": str(pmtiles_path),
+            "meta_filename": meta_filename,
             "meta_path": str(meta_path),
+            "latest_alias": meta["latest_alias"],
+            "tag": tag,
             "file_size_bytes": str(file_size),
         }
     )

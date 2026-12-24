@@ -7,22 +7,41 @@ on:
   workflow_dispatch:
     inputs:
       target_datetime:
-        description: "指定UTC時刻 (例: 202612230300 / 空欄なら最新の昼間スロット)"
+        description: "指定UTC時刻 (例: 202612230300 / 空欄なら最新の対象スロット)"
         required: false
         default: ""
-      min_zoom:
-        description: "最小ズーム (例: 3)"
-        required: false
-        default: "3"
-      max_zoom:
-        description: "最大ズーム (8=0.5km基準 / 9=高精細・容量大)"
+      product_type:
+        description: "生成種別 (true_color=カラー / vis_red=0.5km白黒 / vis_blue,vis_green,nir=1.0km白黒 / ir=2.0km白黒 / band=指定バンド)"
         required: false
         type: choice
         options:
+          - "true_color"
+          - "vis_red"
+          - "vis_blue"
+          - "vis_green"
+          - "nir"
+          - "ir"
+          - "band"
+        default: "true_color"
+      band_id:
+        description: "product_type=band 時のバンド (B01〜B16)"
+        required: false
+        default: "B13"
+      min_zoom:
+        description: "最小ズーム (容量削減のため既定 4)"
+        required: false
+        default: "4"
+      max_zoom:
+        description: "最大ズーム (0=種別ごとの最高解像度自動 / 6,7,8,9)"
+        required: false
+        type: choice
+        options:
+          - "0"
           - "8"
-          - "9"
           - "7"
-        default: "8"
+          - "6"
+          - "9"
+        default: "0"
       tile_format:
         description: "タイル画像形式 (透過対応)"
         required: false
@@ -31,8 +50,13 @@ on:
           - "png"
           - "webp"
         default: "png"
+      compact_low_zoom:
+        description: "低ズーム帯(<=6)をWebP軽量化して容量削減"
+        required: false
+        type: boolean
+        default: true
       render_mode:
-        description: "合成モード (simple_rgb=安定・高速 / satpy_true_color=satpy標準)"
+        description: "true_color 合成モード (simple_rgb=安定・高速 / satpy_true_color=satpy標準)"
         required: false
         type: choice
         options:
@@ -75,9 +99,12 @@ jobs:
       S3_PRODUCT_PREFIX: "AHI-L1b-Japan"
       KEEP_GENERATIONS: "3"
       PUBLIC_BASE_URL: ${{ vars.PUBLIC_BASE_URL }}
-      MIN_ZOOM: ${{ github.event.inputs.min_zoom || '3' }}
-      MAX_ZOOM: ${{ github.event.inputs.max_zoom || '8' }}
+      PRODUCT_TYPE: ${{ github.event.inputs.product_type || 'true_color' }}
+      BAND_ID: ${{ github.event.inputs.band_id || 'B13' }}
+      MIN_ZOOM: ${{ github.event.inputs.min_zoom || '4' }}
+      MAX_ZOOM: ${{ github.event.inputs.max_zoom || '0' }}
       TILE_FORMAT: ${{ github.event.inputs.tile_format || 'png' }}
+      COMPACT_LOW_ZOOM: ${{ github.event.inputs.compact_low_zoom || 'true' }}
       RENDER_MODE: ${{ github.event.inputs.render_mode || 'simple_rgb' }}
       RESAMPLER: ${{ github.event.inputs.resampler || 'nearest' }}
       TARGET_DATETIME: ${{ github.event.inputs.target_datetime || '' }}
@@ -121,7 +148,7 @@ jobs:
           "$HOME/.local/bin/pmtiles" version
 
       - name: Cache pyspectral LUT (used only in satpy_true_color mode)
-        if: env.RENDER_MODE == 'satpy_true_color'
+        if: env.RENDER_MODE == 'satpy_true_color' && env.PRODUCT_TYPE == 'true_color'
         uses: actions/cache@v4
         with:
           path: ~/.local/share/pyspectral
@@ -146,7 +173,8 @@ jobs:
             --region "${AWS_REGION}" \
             --product-prefix "${S3_PRODUCT_PREFIX}" \
             --area-id "${AREA_ID}" \
-            --bands "B01,B02,B03,B04" \
+            --product-type "${PRODUCT_TYPE}" \
+            --band "${BAND_ID}" \
             --out-dir "work/raw" \
             --lookback-hours 24 \
             --min-solar-elevation 5.0 \
@@ -157,46 +185,41 @@ jobs:
         if: steps.fetch.outputs.skip_same_slot != 'true'
         run: |
           set -euo pipefail
-          # python3 scripts/build_pmtiles.py \
-          #   --input-dir "work/raw" \
-          #   --tmp-dir "work/tmp" \
-          #   --out-dir "work/out" \
-          #   --area-id "${AREA_ID}" \
-          #   --mode "${RENDER_MODE}" \
-          #   --resampler "bilinear" \
-          #   --min-zoom "${MIN_ZOOM}" \
-          #   --max-zoom "${MAX_ZOOM}" \
-          #   --tile-format "${TILE_FORMAT}" \
-          #   --webp-quality 85 \
-          #   --gamma 2.2 \
-          #   --gain 1.05 \
-          #   --nir-green-weight 0.07
+          COMPACT_ARGS=()
+          if [[ "${COMPACT_LOW_ZOOM}" == "true" ]]; then
+            COMPACT_ARGS+=(--compact-low-zoom --compact-max-zoom 6 --compact-webp-quality 65)
+          fi
+
           python3 scripts/build_pmtiles.py \
             --input-dir "work/raw" \
             --tmp-dir "work/tmp" \
             --out-dir "work/out" \
             --area-id "${AREA_ID}" \
+            --product-type "${PRODUCT_TYPE}" \
+            --band "${BAND_ID}" \
             --mode "${RENDER_MODE}" \
             --resampler "${RESAMPLER}" \
             --radius-of-influence 10000 \
             --tif-compress "none" \
             --gdal-threads "ALL_CPUS" \
             --gdal-cachemax-mb 512 \
-            --overview-resampling "bilinear" \
+            --overview-resampling "${RESAMPLER}" \
             --min-zoom "${MIN_ZOOM}" \
             --max-zoom "${MAX_ZOOM}" \
             --tile-format "${TILE_FORMAT}" \
-            --webp-quality 85 \
+            --webp-quality 82 \
             --gamma 2.2 \
             --gain 1.05 \
-            --nir-green-weight 0.07
+            --nir-green-weight 0.07 \
+            --skip-verify \
+            "${COMPACT_ARGS[@]}"
 
           # 元データ(.DAT)と一時領域を削除してディスクを節約
           rm -rf work/raw work/tmp
           ls -lh work/out/
           df -h
 
-      - name: Deploy to Xserver via SSH/SCP (atomic swap)
+      - name: Deploy PMTiles and JSON to Xserver via SSH/SCP (viewer excluded)
         if: steps.fetch.outputs.skip_same_slot != 'true'
         env:
           XSERVER_HOST: ${{ secrets.XSERVER_HOST }}
@@ -206,12 +229,15 @@ jobs:
           XSERVER_KNOWN_HOSTS: ${{ secrets.XSERVER_KNOWN_HOSTS }}
           XSERVER_REMOTE_DIR: ${{ secrets.XSERVER_REMOTE_DIR }}
           PMTILES_FILE: ${{ steps.build.outputs.pmtiles_file }}
+          META_FILENAME: ${{ steps.build.outputs.meta_filename }}
+          LATEST_ALIAS: ${{ steps.build.outputs.latest_alias }}
+          TAG: ${{ steps.build.outputs.tag }}
         run: |
           set -euo pipefail
           PORT="${XSERVER_PORT:-10022}"
           REMOTE_DIR="${XSERVER_REMOTE_DIR%/}"
           PMTILES_PATH="work/out/${PMTILES_FILE}"
-          META_PATH="work/out/latest.json"
+          META_PATH="work/out/${META_FILENAME}"
 
           if [[ -z "${XSERVER_HOST}" || -z "${XSERVER_USER}" || -z "${XSERVER_SSH_KEY}" || -z "${REMOTE_DIR}" ]]; then
             echo "[ERROR] 必須の GitHub Secrets (XSERVER_HOST / XSERVER_USER / XSERVER_SSH_KEY / XSERVER_REMOTE_DIR) が未設定です。"
@@ -236,25 +262,25 @@ jobs:
 
           ssh "${SSH_OPTS[@]}" "${XSERVER_USER}@${XSERVER_HOST}" "mkdir -p '${REMOTE_DIR}'"
 
-          # 1) 世代ファイル名で .tmp アップロード -> アトミック mv
+          # 1) 世代ファイル名で .tmp アップロード -> アトミック mv（index.html / .htaccess は送らない）
           scp "${SCP_OPTS[@]}" "${PMTILES_PATH}" "${XSERVER_USER}@${XSERVER_HOST}:${REMOTE_DIR}/${PMTILES_FILE}.tmp"
           ssh "${SSH_OPTS[@]}" "${XSERVER_USER}@${XSERVER_HOST}" "mv -f '${REMOTE_DIR}/${PMTILES_FILE}.tmp' '${REMOTE_DIR}/${PMTILES_FILE}' && chmod 644 '${REMOTE_DIR}/${PMTILES_FILE}'"
 
-          # 2) 固定名 latest.pmtiles 互換コピーをアトミック置換
-          ssh "${SSH_OPTS[@]}" "${XSERVER_USER}@${XSERVER_HOST}" "cp -f '${REMOTE_DIR}/${PMTILES_FILE}' '${REMOTE_DIR}/latest.pmtiles.tmp' && mv -f '${REMOTE_DIR}/latest.pmtiles.tmp' '${REMOTE_DIR}/latest.pmtiles' && chmod 644 '${REMOTE_DIR}/latest.pmtiles'"
+          # 2) 固定名エイリアスをアトミック置換
+          ssh "${SSH_OPTS[@]}" "${XSERVER_USER}@${XSERVER_HOST}" "cp -f '${REMOTE_DIR}/${PMTILES_FILE}' '${REMOTE_DIR}/${LATEST_ALIAS}.tmp' && mv -f '${REMOTE_DIR}/${LATEST_ALIAS}.tmp' '${REMOTE_DIR}/${LATEST_ALIAS}' && chmod 644 '${REMOTE_DIR}/${LATEST_ALIAS}'"
 
-          # 3) latest.json を最後にアトミック置換
-          scp "${SCP_OPTS[@]}" "${META_PATH}" "${XSERVER_USER}@${XSERVER_HOST}:${REMOTE_DIR}/latest.json.tmp"
-          ssh "${SSH_OPTS[@]}" "${XSERVER_USER}@${XSERVER_HOST}" "mv -f '${REMOTE_DIR}/latest.json.tmp' '${REMOTE_DIR}/latest.json' && chmod 644 '${REMOTE_DIR}/latest.json'"
+          # 3) JSON メタデータを最後にアトミック置換
+          scp "${SCP_OPTS[@]}" "${META_PATH}" "${XSERVER_USER}@${XSERVER_HOST}:${REMOTE_DIR}/${META_FILENAME}.tmp"
+          ssh "${SSH_OPTS[@]}" "${XSERVER_USER}@${XSERVER_HOST}" "mv -f '${REMOTE_DIR}/${META_FILENAME}.tmp' '${REMOTE_DIR}/${META_FILENAME}' && chmod 644 '${REMOTE_DIR}/${META_FILENAME}'"
 
           # 4) 古い世代ファイルを削除（直近 KEEP_GENERATIONS 件のみ維持）
-          ssh "${SSH_OPTS[@]}" "${XSERVER_USER}@${XSERVER_HOST}" "bash -c \"ls -1t '${REMOTE_DIR}'/himawari_jp01_*.pmtiles 2>/dev/null | tail -n +$((KEEP_GENERATIONS + 1)) | xargs -r rm -f\""
+          ssh "${SSH_OPTS[@]}" "${XSERVER_USER}@${XSERVER_HOST}" "bash -c \"ls -1t '${REMOTE_DIR}'/himawari_jp01_${TAG}_*.pmtiles 2>/dev/null | tail -n +$((KEEP_GENERATIONS + 1)) | xargs -r rm -f\""
 
       - name: Verify HTTP Range (206 Partial Content) on deployed file
         if: steps.fetch.outputs.skip_same_slot != 'true' && env.PUBLIC_BASE_URL != ''
         run: |
           set -euo pipefail
-          URL="${PUBLIC_BASE_URL%/}/latest.pmtiles"
+          URL="${PUBLIC_BASE_URL%/}/${LATEST_ALIAS}"
           echo "[INFO] Checking Range response: ${URL}"
           STATUS="$(curl -s -o /dev/null -w '%{http_code}' -H 'Range: bytes=0-127' "${URL}")"
           echo "[INFO] HTTP Status: ${STATUS}"

@@ -24,6 +24,55 @@ from botocore.config import Config
 
 JST = timezone(timedelta(hours=9))
 
+# PRODUCT_TYPE_BANDS = {
+#     "true_color": ["B01", "B02", "B03", "B04"],
+# }
+PRODUCT_TYPE_BANDS: dict[str, list[str]] = {
+    "true_color": ["B01", "B02", "B03", "B04"],
+    "vis_red": ["B03"],
+    "vis_blue": ["B01"],
+    "vis_green": ["B02"],
+    "nir": ["B04"],
+    "ir": ["B13"],
+    "band": ["B13"],
+}
+
+PRODUCT_TYPE_DEFAULT_MAX_ZOOM: dict[str, int] = {
+    "true_color": 8,
+    "vis_red": 8,
+    "vis_blue": 7,
+    "vis_green": 7,
+    "nir": 7,
+    "ir": 6,
+    "band": 6,
+}
+
+
+def resolve_bands_for_product(product_type: str, custom_band: str, explicit_bands: str) -> tuple[list[str], int]:
+    """product_type / custom_band から取得対象バンドと既定 max_zoom を決定する。"""
+    ptype = product_type.strip().lower()
+    if ptype == "band":
+        b = custom_band.strip().upper()
+        if not re.match(r"^B(0[1-9]|1[0-6])$", b):
+            raise ValueError(f"--band の指定が不正です: '{custom_band}' (例: B03, B04, B13)")
+        band_num = int(b[1:])
+        if band_num == 3:
+            default_max_zoom = 8
+        elif band_num in (1, 2, 4):
+            default_max_zoom = 7
+        else:
+            default_max_zoom = 6
+        return [b], default_max_zoom
+
+    if explicit_bands.strip():
+        bands = [x.strip().upper() for x in explicit_bands.split(",") if x.strip()]
+        default_max_zoom = PRODUCT_TYPE_DEFAULT_MAX_ZOOM.get(ptype, 8)
+        return bands, default_max_zoom
+
+    if ptype not in PRODUCT_TYPE_BANDS:
+        raise ValueError(f"未対応の --product-type です: '{product_type}'")
+    return list(PRODUCT_TYPE_BANDS[ptype]), PRODUCT_TYPE_DEFAULT_MAX_ZOOM[ptype]
+
 
 def write_github_output(values: dict[str, str]) -> None:
     """GitHub Actions の $GITHUB_OUTPUT に値を追記する。"""
@@ -141,6 +190,7 @@ def find_slot_objects(
     prefix: str,
     area_id: str,
     required_bands: list[str],
+    allow_optional_b04: bool = False,
 ) -> tuple[dict[str, list[str]], list[str]]:
     """指定スロットディレクトリから必要バンドのキーを抽出する。"""
     keys = list_objects_in_prefix(s3_client, bucket, prefix)
@@ -150,7 +200,11 @@ def find_slot_objects(
         band = parse_band_from_filename(name, area_id)
         if band and band in required_bands:
             found.setdefault(band, []).append(key)
-    missing = [b for b in required_bands if b not in found]
+    # true_color の場合、B04 は任意（無ければ B01/B02/B03 で続行して取得失敗を防ぐ）
+    effective_required = [
+        b for b in required_bands if not (allow_optional_b04 and b == "B04")
+    ]
+    missing = [b for b in effective_required if b not in found]
     return found, missing
 
 
@@ -165,13 +219,16 @@ def select_best_slot(
     min_solar_elevation: float,
     ref_lat: float,
     ref_lon: float,
+    allow_optional_b04: bool = False,
 ) -> tuple[datetime, dict[str, list[str]], float, str]:
     """条件を満たす最新スロットを返す。"""
     base_prefix = product_prefix.strip("/")
 
     if target_dt is not None:
         slot_prefix = f"{base_prefix}/{target_dt:%Y}/{target_dt:%m}/{target_dt:%d}/{target_dt:%H%M}/"
-        found, missing = find_slot_objects(s3_client, bucket, slot_prefix, area_id, required_bands)
+        found, missing = find_slot_objects(
+            s3_client, bucket, slot_prefix, area_id, required_bands, allow_optional_b04=allow_optional_b04
+        )
         if missing:
             raise RuntimeError(
                 f"指定スロット {slot_prefix} に必要バンドが不足しています: missing={missing}, found={sorted(found.keys())}"
@@ -206,10 +263,12 @@ def select_best_slot(
                 continue
 
             elev = calc_solar_elevation_deg(slot_dt, ref_lat, ref_lon)
-            if elev < min_solar_elevation:
+            if min_solar_elevation > 0.0 and elev < min_solar_elevation:
                 continue
 
-            found, missing = find_slot_objects(s3_client, bucket, slot_prefix, area_id, required_bands)
+            found, missing = find_slot_objects(
+                s3_client, bucket, slot_prefix, area_id, required_bands, allow_optional_b04=allow_optional_b04
+            )
             if not missing:
                 print(
                     f"[INFO] 採用スロット: {slot_dt:%Y-%m-%d %H:%M} UTC "
@@ -275,9 +334,25 @@ def main() -> int:
     parser.add_argument("--product-prefix", default=os.environ.get("S3_PRODUCT_PREFIX", "AHI-L1b-Japan"))
     parser.add_argument("--area-id", default=os.environ.get("AREA_ID", "JP01"))
     parser.add_argument(
+        "--product-type",
+        choices=["true_color", "vis_red", "vis_blue", "vis_green", "nir", "ir", "band"],
+        default=os.environ.get("PRODUCT_TYPE", "true_color"),
+        help="取得種別 (true_color / vis_red / vis_blue / vis_green / nir / ir / band)",
+    )
+    parser.add_argument(
+        "--band",
+        default=os.environ.get("BAND_ID", "B13"),
+        help="--product-type band 時のバンド指定 (B01〜B16)",
+    )
+    # parser.add_argument(
+    #     "--bands",
+    #     default=os.environ.get("REQUIRED_BANDS", "B01,B02,B03,B04"),
+    #     help="カンマ区切りバンド指定 (例: B01,B02,B03 または B01,B02,B03,B04)",
+    # )
+    parser.add_argument(
         "--bands",
-        default=os.environ.get("REQUIRED_BANDS", "B01,B02,B03,B04"),
-        help="カンマ区切りバンド指定 (例: B01,B02,B03 または B01,B02,B03,B04)",
+        default=os.environ.get("REQUIRED_BANDS", ""),
+        help="カンマ区切りバンド指定（明示指定時のみ --product-type より優先）",
     )
     parser.add_argument("--out-dir", default="work/raw")
     parser.add_argument("--target-datetime", default=os.environ.get("TARGET_DATETIME", ""))
@@ -289,9 +364,25 @@ def main() -> int:
     parser.add_argument("--force", action="store_true")
     args = parser.parse_args()
 
-    required_bands = [b.strip().upper() for b in args.bands.split(",") if b.strip()]
+    # required_bands = [b.strip().upper() for b in args.bands.split(",") if b.strip()]
+    # if not required_bands:
+    #     raise ValueError("--bands が空です。")
+    required_bands, default_max_zoom = resolve_bands_for_product(
+        product_type=args.product_type,
+        custom_band=args.band,
+        explicit_bands=args.bands,
+    )
     if not required_bands:
-        raise ValueError("--bands が空です。")
+        raise ValueError("取得対象バンドが空です。")
+
+    # 赤外・単バンドは夜間も取得できるよう、明示指定がない限り太陽高度しきい値を 0 にする
+    effective_min_solar_elev = args.min_solar_elevation
+    if args.product_type in ("ir", "band") and "MIN_SOLAR_ELEVATION" not in os.environ and args.min_solar_elevation == 5.0:
+        band_num = int(required_bands[0][1:]) if args.product_type == "band" and required_bands[0].startswith("B") else 13
+        if args.product_type == "ir" or band_num >= 5:
+            effective_min_solar_elev = 0.0
+
+    allow_optional_b04 = args.product_type == "true_color" and not args.bands.strip()
 
     target_dt = parse_target_datetime(args.target_datetime) if args.target_datetime.strip() else None
 
@@ -309,9 +400,10 @@ def main() -> int:
         required_bands=required_bands,
         target_dt=target_dt,
         lookback_hours=args.lookback_hours,
-        min_solar_elevation=args.min_solar_elevation,
+        min_solar_elevation=effective_min_solar_elev,
         ref_lat=args.ref_lat,
         ref_lon=args.ref_lon,
+        allow_optional_b04=allow_optional_b04,
     )
 
     timestamp_compact = slot_dt.strftime("%Y%m%d%H%M")
@@ -343,6 +435,9 @@ def main() -> int:
         "product_prefix": args.product_prefix,
         "slot_prefix": slot_prefix,
         "area_id": args.area_id,
+        "product_type": args.product_type,
+        "band_id": required_bands[0] if len(required_bands) == 1 else "",
+        "recommended_max_zoom": default_max_zoom,
         "bands": sorted(found_keys.keys()),
         "slot_utc": slot_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
         "slot_jst": slot_dt.astimezone(JST).strftime("%Y-%m-%d %H:%M JST"),
@@ -362,6 +457,7 @@ def main() -> int:
             "timestamp_compact": timestamp_compact,
             "slot_utc": manifest["slot_utc"],
             "slot_jst": manifest["slot_jst"],
+            "recommended_max_zoom": str(default_max_zoom),
         }
     )
     return 0
