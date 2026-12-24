@@ -278,6 +278,8 @@ jobs:
 
       - name: Verify HTTP Range (206 Partial Content) on deployed file
         if: steps.fetch.outputs.skip_same_slot != 'true' && env.PUBLIC_BASE_URL != ''
+        env:
+          LATEST_ALIAS: ${{ steps.build.outputs.latest_alias }}
         run: |
           set -euo pipefail
           URL="${PUBLIC_BASE_URL%/}/${LATEST_ALIAS}"
